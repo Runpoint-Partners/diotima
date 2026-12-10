@@ -1,0 +1,5 @@
+Socrates is now called Diotima. In Plato's Symposium, Diotima is the teacher Socrates says taught him by questioning him.
+
+The default voice is now a woman's. If you had picked a voice, it stays, and you can change it in Settings.
+
+Your courses, credit and shared links carry over.

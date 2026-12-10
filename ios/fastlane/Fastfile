@@ -1,0 +1,87 @@
+# TestFlight testers for Diotima (called Socrates until 1.0.1; the TestFlight group names keep the old name). Run from ios/: `fastlane testers [external:a@b.com,c@d.com]`
+# Internal group "Socrates Team": the accounts in DIOTIMA_INTERNAL_TESTERS (comma-separated Apple IDs), every build, no review.
+# External group "Socrates Friends": anyone by email; Apple reviews the first build before they get it.
+BUNDLE = "com.samgaddis.rapidtutor"
+INTERNAL = ENV.fetch("DIOTIMA_INTERNAL_TESTERS", "").downcase.split(",").map(&:strip)
+
+def asc!
+  env = File.read(File.expand_path((ENV["ASC_ENV_FILE"] || "~/.appstoreconnect/diotima.env"))).scan(/^(\w+)=(.*)$/).to_h
+  Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+    key_id: env["ASC_KEY_ID"], issuer_id: env["ASC_ISSUER_ID"], filepath: File.expand_path(env["ASC_KEY_PATH"].gsub("$HOME", Dir.home)))
+  Spaceship::ConnectAPI::App.find(BUNDLE) or UI.user_error!("No App Store Connect app for #{BUNDLE} yet")
+end
+
+def group!(app, name, internal)
+  existing = app.get_beta_groups.find { |g| g.name == name }
+  return existing if existing
+  # Raw request: spaceship's create_beta_group always sends public-link fields, which Apple rejects for internal groups.
+  attributes = { name: name, isInternalGroup: internal }
+  attributes[:hasAccessToAllBuilds] = true if internal
+  Spaceship::ConnectAPI.test_flight_request_client.post("v1/betaGroups", {
+    data: { type: "betaGroups", attributes: attributes,
+            relationships: { app: { data: { type: "apps", id: app.id } } } } })
+  app.get_beta_groups.find { |g| g.name == name } or UI.user_error!("Couldn't create group #{name}")
+end
+
+lane :testers do |options|
+  app = asc!
+  team = group!(app, "Socrates Team", true)
+  users = Spaceship::ConnectAPI::User.all.select { |u| INTERNAL.include?(u.username.downcase) }
+  users.each do |u|
+    Spaceship::ConnectAPI.post_beta_tester_assignment(beta_group_ids: [team.id],
+      attributes: { email: u.username, firstName: u.first_name, lastName: u.last_name })
+    UI.message("Internal tester: #{u.first_name} #{u.last_name}")
+  end
+  emails = options[:external].to_s.split(",").map(&:strip).reject(&:empty?)
+  next if emails.empty?
+  friends = group!(app, "Socrates Friends", false)
+  emails.each do |email|
+    Spaceship::ConnectAPI.post_beta_tester_assignment(beta_group_ids: [friends.id], attributes: { email: email })
+    UI.message("External tester: #{email}")
+  end
+end
+
+# Attach a processed build to "Socrates Friends" and submit it for Apple's beta review (once per version;
+# later builds of an approved version usually skip review). `fastlane external build:202612060952`
+# Raw API calls: pilot's distribute_only path never saves the beta description (fastlane bug), so the
+# submission fails with "Beta App Description is missing". Review contact details are already saved on the app.
+lane :external do |options|
+  app = asc!
+  c = Spaceship::ConnectAPI.test_flight_request_client
+  if c.get("v1/apps/#{app.id}/betaAppLocalizations").body["data"].empty?
+    c.post("v1/betaAppLocalizations", { data: { type: "betaAppLocalizations",
+      attributes: { locale: "en-US", feedbackEmail: ENV.fetch("DIOTIMA_FEEDBACK_EMAIL"),
+        description: "Diotima is a voice tutor. Type any topic and it teaches you with the Socratic method: a few placement questions, a skill map, and spoken questions until you master it. Progress is saved per topic." },
+      relationships: { app: { data: { type: "apps", id: app.id } } } } })
+  end
+  friends = group!(app, "Socrates Friends", false)
+  build = Spaceship::ConnectAPI::Build.all(app_id: app.id).find { |b| b.version == options[:build].to_s } or
+    UI.user_error!("Build #{options[:build]} not found (still processing?)")
+  c.post("v1/betaGroups/#{friends.id}/relationships/builds", { data: [{ type: "builds", id: build.id }] })
+  c.post("v1/betaAppReviewSubmissions", { data: { type: "betaAppReviewSubmissions",
+    relationships: { build: { data: { type: "builds", id: build.id } } } } })
+  UI.success("Build #{build.version} submitted for beta review")
+end
+
+# App Store listing: metadata + screenshots from fastlane/metadata and fastlane/screenshots. Never submits.
+lane :listing do |options|
+  env = File.read(File.expand_path((ENV["ASC_ENV_FILE"] || "~/.appstoreconnect/diotima.env"))).scan(/^(\w+)=(.*)$/).to_h
+  api_key = app_store_connect_api_key(key_id: env["ASC_KEY_ID"], issuer_id: env["ASC_ISSUER_ID"],
+                                      key_filepath: File.expand_path(env["ASC_KEY_PATH"].gsub("$HOME", Dir.home)))
+  deliver(api_key: api_key, app_identifier: BUNDLE, app_version: options[:version] || "1.0.1", platform: "ios",
+          skip_binary_upload: true, submit_for_review: false, run_precheck_before_submit: false, force: true,
+          overwrite_screenshots: true, metadata_path: "fastlane/metadata", screenshots_path: "fastlane/screenshots")
+end
+
+# Attach a processed build to the App Store version, push the listing, and submit for review.
+# `fastlane submit build:202612070820` (releases automatically once approved).
+lane :submit do |options|
+  env = File.read(File.expand_path((ENV["ASC_ENV_FILE"] || "~/.appstoreconnect/diotima.env"))).scan(/^(\w+)=(.*)$/).to_h
+  api_key = app_store_connect_api_key(key_id: env["ASC_KEY_ID"], issuer_id: env["ASC_ISSUER_ID"],
+                                      key_filepath: File.expand_path(env["ASC_KEY_PATH"].gsub("$HOME", Dir.home)))
+  deliver(api_key: api_key, app_identifier: BUNDLE, app_version: options[:version] || "1.0.1", platform: "ios",
+          build_number: options[:build].to_s, skip_binary_upload: true, skip_screenshots: true,
+          metadata_path: "fastlane/metadata", submit_for_review: true, automatic_release: true,
+          run_precheck_before_submit: false, force: true,
+          submission_information: { add_id_info_uses_idfa: false, export_compliance_uses_encryption: false })
+end

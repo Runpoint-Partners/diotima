@@ -1,0 +1,14 @@
+Diotima is a voice tutor. Type any topic and it teaches you by asking questions, out loud.
+
+It starts with a few questions to find out what you already know and builds a skill map for the topic. Each session is a spoken back-and-forth: Diotima asks, you answer, and it follows up on what you got wrong. A skill only moves up after you've answered correctly more than once, at least once from memory.
+
+Before a session you can listen to a primer, a five- or ten-minute conversation between two hosts about the big picture or one part of the topic. Primers are made in the background, so you can close the app while one is being made.
+
+Also in the app:
+- Pick the angle you want from a few suggested course focuses, or describe your own.
+- Each topic keeps its skill map and history, so you can pick up where you left off.
+- Daily reminders for a topic or for the app as a whole.
+- Share a course, primers included, with a link. People who don't have the app are taken to the App Store.
+- Choose Diotima's voice and speaking speed, up to 2x.
+
+Pricing: the first ten minutes are free. After that you can buy credit, which pays for sessions and primers at our cost (what OpenAI and ElevenLabs charge us) plus 20%. Or add your own OpenAI API key and pay OpenAI directly; Diotima then charges nothing.

@@ -1,0 +1,44 @@
+name = "rapid-tutor"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[vars]
+OPENAI_REALTIME_MODEL = "gpt-realtime-2.1"
+OPENAI_TEXT_MODEL = "gpt-5.5"
+BUNDLE_ID = "com.samgaddis.rapidtutor"
+SHARE_BASE = "https://diotima.runpoint.ai"
+# ElevenLabs voices for the primer podcast: Maya (host) = Jessica, Theo (expert) = Chris.
+VOICE_HOST = "cgSgspJ2msm6clMCkdW9"
+VOICE_EXPERT = "iP95p4xoKVk53GoZ742B"
+
+# Secrets (set with `npx wrangler secret put NAME`, never in this file):
+#   OPENAI_API_KEY  the OpenAI key; never leaves the Worker
+#   ELEVENLABS_API_KEY  podcast voices (text-to-dialogue, eleven_v3)
+#   SESSION_SECRET      signs app session tokens (after Sign in with Apple)
+#   STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET  payments
+#   APP_KEY         shared key the iPhone app sends as X-App-Key
+#   TESTER_EMAILS   optional: comma-separated Apple ID emails that get the 3-hour tester allowance
+
+# One Durable Object per primer job: writes the script, then records one part per alarm.
+[[durable_objects.bindings]]
+name = "PRIMER_JOB"
+class_name = "PrimerJob"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PrimerJob"]
+
+# One per install: seconds of free time used.
+[[durable_objects.bindings]]
+name = "ACCOUNT"
+class_name = "Account"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Account"]
+
+# Shared courses (metadata + primer audio).
+[[kv_namespaces]]
+binding = "SHARES"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"  # npx wrangler kv namespace create SHARES

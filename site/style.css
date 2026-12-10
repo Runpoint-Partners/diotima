@@ -1,0 +1,14 @@
+:root{--night:#090c18;--card:rgba(255,255,255,.055);--line:rgba(228,188,113,.22);--gold:#e4bc71;--ink:#f3ede2;--muted:#9ea6bd}
+*{box-sizing:border-box}html,body{margin:0}
+body{min-height:100vh;background:var(--night) url(/img/marble.jpg) center/cover fixed;color:var(--ink);font:17px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+body::before{content:"";position:fixed;inset:0;background:linear-gradient(180deg,rgba(9,12,24,.35),rgba(9,12,24,.85));z-index:-1}
+main{max-width:640px;margin:0 auto;padding:48px 16px 64px}
+h1,h2,h3{font-family:"New York",ui-serif,Georgia,serif;font-weight:600;line-height:1.2;margin:0 0 .4em}
+h1{font-size:2.4rem}h2{font-size:1.35rem;margin-top:1.6em}
+a{color:var(--gold)}p,li{color:var(--ink)}.muted{color:var(--muted)}
+.hero{display:flex;gap:16px;align-items:center;margin-bottom:28px}.hero img{width:96px;height:96px;filter:drop-shadow(0 0 24px rgba(228,188,113,.45))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:20px;margin:16px 0;backdrop-filter:blur(8px)}
+.btn{display:inline-block;padding:13px 22px;border-radius:999px;background:linear-gradient(135deg,var(--ink),var(--gold));color:var(--night);font-weight:600;text-decoration:none;margin:6px 8px 6px 0}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.chip{display:inline-block;font-size:.7rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--gold);margin-bottom:4px}
+audio{width:100%;margin-top:10px}footer{margin-top:40px;font-size:.85rem;color:var(--muted)}footer a{color:var(--muted)}

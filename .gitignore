@@ -1,0 +1,12 @@
+.DS_Store
+ios/config/Secrets.xcconfig
+ios/build/
+ios/*.xcodeproj/
+worker/.dev.vars
+worker/.wrangler/
+node_modules/
+
+# fastlane
+ios/fastlane/report.xml
+ios/fastlane/README.md
+site/.wrangler/
