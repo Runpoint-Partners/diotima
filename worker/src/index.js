@@ -1,5 +1,9 @@
-// Diotima backend. Keeps every API key server-side; the iPhone app authenticates with X-App-Key.
-//   POST /session         -> short-lived OpenAI Realtime client secret for the voice tutor
+// Diotima backend, for the iPhone app and the web app. Keeps every API key server-side.
+// The iPhone app sends X-App-Key and signs in with Apple; the web app is let in by its origin and signs in
+// with a code sent by email. Either way, everything that spends a key needs the session token.
+//   GET  /relay           WebSocket: the metered voice session (token in the header, or ?token= from a browser)
+//   POST /auth/apple      {identityToken} -> {token, account}
+//   POST /auth/request-code {email} then POST /auth/verify-code {email, code} -> {token, email, account}
 //   POST /flavors         {topic} -> {options:[{title, pitch, focus[]}]}  course "flavors" to pick from
 //   POST /primer/start    {jobId, topic, vision?, subtopic?, minutes?, script?} -> job status (idempotent on jobId)
 //   POST /primer/status   {jobId} -> job status
@@ -14,6 +18,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Account } from "./account.js";
 import { verifyAppleToken, issueToken, readToken } from "./auth.js";
+import { normalizeEmail, emailToUserId, generateCode, hashCode, sendLoginEmail } from "./email.js";
 import { stripe, verifyWebhook } from "./stripe.js";
 import { chargeForCreditCents, RECHARGE_CENTS } from "./pricing.js";
 import { createShare, uploadAudio, getShare, getAudio, uploadOgImage, getOgImage } from "./share.js";
@@ -39,6 +44,32 @@ async function safeEqual(a, b) {
   for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
   return diff === 0;
 }
+
+// ---------- The web app ----------
+
+/// The request's origin, if it is one of the web app's (ALLOWED_ORIGINS, comma-separated). A browser can't
+/// keep an app key secret, so its origin stands in for one. Like the app key, this only keeps stray traffic
+/// out: anything that spends a key still needs a session token.
+function webOrigin(request, env) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return null;
+  const allowed = String(env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  return allowed.includes(origin) ? origin : null;
+}
+
+function corsHeaders(request, env) {
+  const origin = webOrigin(request, env);
+  if (!origin) return null;
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+  };
+}
+
+const CODES_PER_IP_PER_DAY = 8;
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -85,11 +116,12 @@ const FLAVORS_SCHEMA = {
   },
 };
 
-async function flavors(env, { topic }) {
+async function flavors(env, { topic }, apiKey) {
   if (!topic?.trim()) throw new HttpError(400, "Missing topic.");
   return structured(env, {
     name: "course_flavors",
     schema: FLAVORS_SCHEMA,
+    apiKey,
     instructions:
       "You design short self-study courses. Given a topic, propose 4 distinct angles ('flavors') someone might " +
       "want, differing by goal and depth (e.g. practical day-one user, decision-maker overview, deep expert, " +
@@ -553,6 +585,49 @@ const ROUTES = {
     const acct = await account(env, userId, "init", { channel, email: apple.email });
     return json({ token: await issueToken(env.SESSION_SECRET, userId), account: acct });
   },
+  // Web sign-in: a 6-digit code by email. Codes live in the AUTH_CODES namespace for ten minutes.
+  "/auth/request-code": async (env, body, request) => {
+    if (!env.SESSION_SECRET || !env.AUTH_CODES) throw new HttpError(503, "Sign-in isn't set up.");
+    const email = normalizeEmail(body.email);
+    if (!email) throw new HttpError(400, "Enter a valid email address.");
+    // One code per address every 30 seconds. (KV entries can't expire sooner than 60, so it holds the time.)
+    const lastSent = Number(await env.AUTH_CODES.get(`rate:${email}`));
+    if (lastSent && Date.now() - lastSent < 30_000) throw new HttpError(429, "We just sent a code. Wait 30 seconds before asking for another.");
+    // Each new address is another stretch of free time, so one network can only ask for a few codes a day.
+    const ipKey = `ip:${request.headers.get("CF-Connecting-IP") || "unknown"}:${Math.floor(Date.now() / 86_400_000)}`;
+    const ipCount = Number(await env.AUTH_CODES.get(ipKey)) || 0;
+    if (ipCount >= CODES_PER_IP_PER_DAY) throw new HttpError(429, "Too many sign-in codes from this network today. Try again tomorrow.");
+    await env.AUTH_CODES.put(ipKey, String(ipCount + 1), { expirationTtl: 86_400 });
+    const code = generateCode();
+    await env.AUTH_CODES.put(`otp:${email}`, JSON.stringify({ digest: await hashCode(env.SESSION_SECRET, email, code), attempts: 0 }), { expirationTtl: 600 });
+    await env.AUTH_CODES.put(`rate:${email}`, String(Date.now()), { expirationTtl: 60 });
+    let sent;
+    try { sent = await sendLoginEmail(env, email, code); }
+    catch (err) { throw new HttpError(502, "Couldn't send the sign-in email. Try again in a moment."); }
+    return json({ ok: true, email, ...(sent.devCode ? { devCode: sent.devCode } : {}) });
+  },
+  "/auth/verify-code": async (env, body) => {
+    if (!env.SESSION_SECRET || !env.AUTH_CODES) throw new HttpError(503, "Sign-in isn't set up.");
+    const email = normalizeEmail(body.email);
+    const code = String(body.code || "").replace(/\s+/g, "");
+    if (!email || !/^\d{6}$/.test(code)) throw new HttpError(400, "Enter the 6-digit code from your email.");
+    const stored = await env.AUTH_CODES.get(`otp:${email}`);
+    if (!stored) throw new HttpError(401, "That code expired. Ask for a new one.");
+    const record = JSON.parse(stored);
+    if (record.attempts >= 5) {
+      await env.AUTH_CODES.delete(`otp:${email}`);
+      throw new HttpError(429, "Too many wrong tries. Ask for a new code.");
+    }
+    if (!(await safeEqual(await hashCode(env.SESSION_SECRET, email, code), record.digest))) {
+      record.attempts += 1;
+      await env.AUTH_CODES.put(`otp:${email}`, JSON.stringify(record), { expirationTtl: 600 });
+      throw new HttpError(401, "That code isn't right. Check your email and try again.");
+    }
+    await env.AUTH_CODES.delete(`otp:${email}`);
+    const userId = await emailToUserId(email);
+    const acct = await account(env, userId, "init", { channel: "web", email });
+    return json({ token: await issueToken(env.SESSION_SECRET, userId), email, account: acct });
+  },
   "/account/delete": async (env, body, request) => json(await account(env, await requireUser(env, request), "delete")),
   "/billing/auto": async (env, body, request) => json(await account(env, await requireUser(env, request), "auto", { on: !!body.on })),
   "/billing/checkout": async (env, body, request) => {
@@ -561,6 +636,9 @@ const ROUTES = {
     const { customer, error } = await account(env, userId, "customer");
     if (!customer) throw new HttpError(502, error || "Payment provider error. Try again.");
     const base = env.SHARE_BASE || "https://diotima.runpoint.ai";
+    // A web account comes back to the web app; the iPhone app comes back through the site's /paid page.
+    const web = userId.startsWith("web-") && env.WEB_APP_BASE;
+    const back = (status) => (web ? `${env.WEB_APP_BASE}/app/?paid=${status}` : `${base}/paid?status=${status}`);
     const session = await stripe(env, "POST", "checkout/sessions", {
       mode: "payment", customer, client_reference_id: userId,
       line_items: [
@@ -568,7 +646,7 @@ const ROUTES = {
       ],
       payment_intent_data: { setup_future_usage: "off_session", statement_descriptor_suffix: "DIOTIMA", metadata: { kind: "socrates_credit", userId, creditCents: RECHARGE_CENTS } },
       metadata: { kind: "socrates_credit", userId, creditCents: RECHARGE_CENTS },
-      success_url: `${base}/paid?status=ok`, cancel_url: `${base}/paid?status=cancelled`,
+      success_url: back("ok"), cancel_url: back("cancelled"),
     });
     return json({ url: session.url });
   },
@@ -576,6 +654,8 @@ const ROUTES = {
   "/share/get": async (env, body) => getShare(env, String(body.id || "")),
   "/flavors": async (env, body, request) => {
     // Free, but each one is a model call on Diotima's key, so an account gets a day's worth and no more.
+    // With the learner's own key (the web app offers this without an account) it's their call to make.
+    if (typeof body.openaiKey === "string" && body.openaiKey.startsWith("sk-")) return json(await flavors(env, body, body.openaiKey));
     const limit = await account(env, await requireUser(env, request), "flavors");
     if (limit.refused) throw new HttpError(429, TOO_MANY_IDEAS);
     return json(await flavors(env, body));
@@ -605,6 +685,18 @@ const ROUTES = {
 
 export default {
   async fetch(request, env) {
+    const cors = corsHeaders(request, env);
+    if (request.method === "OPTIONS") return new Response(null, { status: cors ? 204 : 403, headers: cors || {} });
+    const res = await handle(request, env);
+    if (!cors || res.status === 101) return res;
+    const out = new Response(res.body, res);   // a copy: responses from Durable Objects have fixed headers
+    for (const [name, value] of Object.entries(cors)) out.headers.set(name, value);
+    return out;
+  },
+};
+
+async function handle(request, env) {
+  {
     const url = new URL(request.url);
     // Stripe calls this directly; it's authenticated by its signature, not the app key.
     if (url.pathname === "/billing/webhook" && request.method === "POST") return stripeWebhook(request, env);
@@ -614,12 +706,17 @@ export default {
     if (url.pathname === "/share/og" && request.method === "GET") return getOgImage(env, url.searchParams.get("id") || "");
 
     const given = request.headers.get("X-App-Key") || "";
-    const appOK = env.APP_KEY && (await safeEqual(given, env.APP_KEY));
+    const keyOK = env.APP_KEY && (await safeEqual(given, env.APP_KEY));
+    const fromWeb = !!webOrigin(request, env);
+    const appOK = keyOK || fromWeb;
 
     // Metered relay for sessions on Diotima's key.
     if (url.pathname === "/relay" && request.headers.get("Upgrade") === "websocket") {
       if (!appOK) return json({ error: "Unauthorized" }, 401);
-      const userId = await currentUser(env, request, null);
+      // A browser can't set headers on a WebSocket, so here (and only here) the token may come in the address.
+      const queryToken = url.searchParams.get("token");
+      const fromQuery = queryToken && env.SESSION_SECRET ? await readToken(env.SESSION_SECRET, queryToken) : null;
+      const userId = (await currentUser(env, request)) || (fromQuery && validUser(fromQuery) ? fromQuery : null);
       if (!userId) return json({ error: "Please sign in again." }, 401);
       const acct = await account(env, userId, "get");
       if (!acct.ok) return json({ error: FREE_TIME_USED, code: "free_time_used" }, 402);
@@ -629,25 +726,26 @@ export default {
       });
     }
     if (url.pathname === "/share/og-upload" && request.method === "POST") {
-      if (!appOK) return json({ error: "Unauthorized" }, 401);
-      const userId = await currentUser(env, request, null);
+      if (!keyOK) return json({ error: "Unauthorized" }, 401);
+      const userId = await currentUser(env, request);
       if (!userId) return json({ error: "Please sign in again." }, 401);
       return uploadOgImage(env, userId, url, request);
     }
     if (url.pathname === "/share/upload" && request.method === "POST") {
-      if (!appOK) return json({ error: "Unauthorized" }, 401);
-      const userId = await currentUser(env, request, null);
+      if (!keyOK) return json({ error: "Unauthorized" }, 401);
+      const userId = await currentUser(env, request);
       if (!userId) return json({ error: "Please sign in again." }, 401);
       return uploadAudio(env, userId, url, request);
     }
 
     const route = ROUTES[url.pathname];
     if (!route) return json({ error: "Not found" }, 404);
-    if (request.method !== "POST") return json({ error: "Use POST" }, 405);
+    // The web app reads its account with GET; everything else is POST.
+    if (request.method !== "POST" && !(request.method === "GET" && url.pathname === "/account")) return json({ error: "Use POST" }, 405);
     if (!env.APP_KEY || !env.OPENAI_API_KEY) return json({ error: "Backend isn't configured." }, 503);
     if (!appOK) return json({ error: "Unauthorized" }, 401);
     try {
-      const body = await request.json().catch(() => ({}));
+      const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
       return await route(env, body, request);
     } catch (err) {
       if (err instanceof HttpError) return json({ error: err.message }, err.status);
@@ -655,5 +753,5 @@ export default {
       console.error(err);
       return json({ error: "Something went wrong. Try again." }, 500);
     }
-  },
-};
+  }
+}

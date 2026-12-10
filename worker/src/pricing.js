@@ -40,6 +40,6 @@ export function chargeForCreditCents(creditCents) {
   return creditCents;   // no separate card fee: the 20% margin covers it
 }
 
-export const FREE_SECONDS = { appstore: 600, testflight: 10800 };
+export const FREE_SECONDS = { appstore: 600, web: 600, testflight: 10800 };
 export const RECHARGE_CENTS = 1000;          // $10 of credit per (auto-)recharge
 export const RECHARGE_BELOW_MICROS = 1_000_000; // top up when credit drops under $1

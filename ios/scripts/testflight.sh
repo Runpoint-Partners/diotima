@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 upload=1
 build=$(date +%Y%m%d%H%M)
 case "${1:-}" in --export-only) upload=0 ;; "") ;; *) build=$1 ;; esac
+# fastlane/.env (untracked) can name the key file with ASC_ENV_FILE, as it does for the fastlane lanes.
+if [ -f fastlane/.env ]; then set -a; source fastlane/.env; set +a; fi
 source "${ASC_ENV_FILE:-$HOME/.appstoreconnect/diotima.env}"
 out="build/testflight/$build"
 mkdir -p "$out"

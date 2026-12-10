@@ -10,3 +10,9 @@ node_modules/
 ios/fastlane/report.xml
 ios/fastlane/README.md
 site/.wrangler/
+
+# Local deploy and release settings (ids, tester emails, review contact details)
+worker/.deploy.env
+worker/.wrangler.deploy.toml
+ios/fastlane/.env
+ios/fastlane/metadata/review_information/

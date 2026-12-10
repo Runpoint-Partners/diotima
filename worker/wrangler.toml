@@ -15,6 +15,10 @@ SHARE_BASE = "https://diotima.runpoint.ai"
 # ElevenLabs voices for the primer podcast: Maya (host) = Jessica, Theo (expert) = Chris.
 VOICE_HOST = "cgSgspJ2msm6clMCkdW9"
 VOICE_EXPERT = "iP95p4xoKVk53GoZ742B"
+# The web app: where it lives, which origins may call this Worker from a browser, and the sign-in email's sender.
+WEB_APP_BASE = "https://learn.runpoint.ai"
+ALLOWED_ORIGINS = "https://learn.runpoint.ai,https://runpoint-learn.pages.dev,http://localhost:8788,http://127.0.0.1:8788"
+FROM_EMAIL = "Diotima <socrates@runpoint.ai>"
 
 # Secrets (set with `npx wrangler secret put NAME`, never in this file):
 #   OPENAI_API_KEY  the OpenAI key; never leaves the Worker
@@ -22,6 +26,7 @@ VOICE_EXPERT = "iP95p4xoKVk53GoZ742B"
 #   SESSION_SECRET      signs app session tokens (after Sign in with Apple)
 #   STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET  payments
 #   APP_KEY         shared key the iPhone app sends as X-App-Key
+#   RESEND_API_KEY  sends the web app's sign-in codes (resend.com)
 #   TESTER_EMAILS   optional: comma-separated Apple ID emails that get the 3-hour tester allowance
 
 # One Durable Object per primer job: writes the script, then records one part per alarm.
@@ -46,3 +51,8 @@ new_sqlite_classes = ["Account"]
 [[kv_namespaces]]
 binding = "SHARES"
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"  # npx wrangler kv namespace create SHARES
+
+# Web sign-in codes, kept for ten minutes.
+[[kv_namespaces]]
+binding = "AUTH_CODES"
+id = "REPLACE_WITH_YOUR_AUTH_CODES_NAMESPACE_ID"  # npx wrangler kv namespace create AUTH_CODES

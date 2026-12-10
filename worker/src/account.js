@@ -19,6 +19,7 @@ export class Account extends DurableObject {
   view(a) {
     return {
       ok: a.freeSeconds > 0 || a.balance > 0,
+      email: a.email || null,
       freeSeconds: Math.max(0, Math.round(a.freeSeconds)),
       balanceCents: Math.floor(a.balance / 10_000),
       autoRecharge: !!a.autoRecharge,
