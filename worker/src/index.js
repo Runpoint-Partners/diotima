@@ -650,7 +650,12 @@ const ROUTES = {
     });
     return json({ url: session.url });
   },
-  "/share/create": async (env, body, request) => createShare(env, await requireUser(env, request), body),
+  "/share/create": async (env, body, request) => {
+    // Sharing publishes a page on the site. Only the iPhone app does it; an email sign-in is too cheap to allow that.
+    const userId = await requireUser(env, request);
+    if (userId.startsWith("web-")) throw new HttpError(403, "Sharing a course needs the iPhone app.");
+    return createShare(env, userId, body);
+  },
   "/share/get": async (env, body) => getShare(env, String(body.id || "")),
   "/flavors": async (env, body, request) => {
     // Free, but each one is a model call on Diotima's key, so an account gets a day's worth and no more.
