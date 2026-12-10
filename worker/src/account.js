@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import { realtimeCostMicros, primerEstimateMicros, chargeForCreditCents, FREE_SECONDS, RECHARGE_CENTS, RECHARGE_BELOW_MICROS, MICROS, MARGIN } from "./pricing.js";
 import { stripe } from "./stripe.js";
 
+const FLAVORS_PER_DAY = 40;
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 export class Account extends DurableObject {
@@ -64,13 +65,35 @@ export class Account extends DurableObject {
         const key = `job-${input.jobId}`;
         if (await this.ctx.storage.get(key)) return json({ ...this.view(a), charged: false });
         const seconds = (input.minutes === 5 ? 5 : 10) * 60;
-        if (a.freeSeconds >= seconds) a.freeSeconds -= seconds;
-        else if (a.balance >= primerEstimateMicros(input.minutes) * MARGIN) a.balance -= Math.round(primerEstimateMicros(input.minutes) * MARGIN);
+        const micros = Math.round(primerEstimateMicros(input.minutes) * MARGIN);
+        let paid;   // what was taken, so a primer that fails before recording can give it back
+        if (a.freeSeconds >= seconds) { a.freeSeconds -= seconds; paid = { seconds }; }
+        else if (a.balance >= micros) { a.balance -= micros; paid = { micros }; }
         else return json({ ...this.view(a), refused: true });
-        await this.ctx.storage.put(key, true);
+        await this.ctx.storage.put(key, paid);
         await this.save(a);
         await this.maybeRecharge(a);
         return json({ ...this.view(a), charged: true });
+      }
+
+      case "primerRefund": {   // once per job, and only for jobs charged since refunds were recorded
+        const key = `job-${input.jobId}`;
+        const paid = await this.ctx.storage.get(key);
+        if (!paid || paid === true || paid.refunded) return json({ ...this.view(a), refunded: false });
+        if (paid.seconds) a.freeSeconds += paid.seconds;
+        if (paid.micros) a.balance += paid.micros;
+        await this.ctx.storage.put(key, { ...paid, refunded: true });
+        await this.save(a);
+        return json({ ...this.view(a), refunded: true });
+      }
+
+      case "flavors": {   // course suggestions are free; cap them per day
+        const day = Math.floor(Date.now() / 86_400_000);
+        if (a.flavorDay !== day) { a.flavorDay = day; a.flavorCount = 0; }
+        if (a.flavorCount >= FLAVORS_PER_DAY) return json({ refused: true });
+        a.flavorCount += 1;
+        await this.save(a);
+        return json({ refused: false });
       }
 
       case "credit": {

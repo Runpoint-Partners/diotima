@@ -3,6 +3,10 @@ main = "src/index.js"
 compatibility_date = "2025-09-01"
 workers_dev = true
 
+# Keep Worker logs so dropped voice connections can be looked up after the fact.
+[observability]
+enabled = true
+
 [vars]
 OPENAI_REALTIME_MODEL = "gpt-realtime-2.1"
 OPENAI_TEXT_MODEL = "gpt-5.5"

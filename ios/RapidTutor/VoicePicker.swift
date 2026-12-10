@@ -52,7 +52,7 @@ final class VoicePreview: ObservableObject {
             let audio = TutorAudio()
             self.realtime = realtime
             self.audio = audio
-            realtime.events.onAudio = { [weak audio] pcm in audio?.play(pcm) }
+            realtime.events.onAudio = { [weak audio] pcm, _ in audio?.play(pcm) }
             realtime.events.onReady = { [weak realtime] in
                 realtime?.sendUserText("Read this aloud exactly: Every answer you give tells me what you believe. So, tell me: why do you think that's true?")
             }

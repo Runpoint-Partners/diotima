@@ -20,7 +20,8 @@ final class RealtimeSession {
         var onReady: () -> Void = {}
         var onUserSpeaking: () -> Void = {}
         var onThinking: () -> Void = {}
-        var onAudio: (Data) -> Void = { _ in }
+        /// PCM, and the id of the conversation item it belongs to.
+        var onAudio: (Data, String?) -> Void = { _, _ in }
         var onTranscriptDelta: (String) -> Void = { _ in }
         var onTranscript: (String) -> Void = { _ in }
         /// What the learner said, and its conversation item id.
@@ -43,6 +44,7 @@ final class RealtimeSession {
     private(set) var closed = false
     private var pingTimer: Timer?
     private var toolCalls: [Task<String, Never>] = []
+    private var respondWhenIdle = false
 
     init(model: String, clientSecret: String) {
         var request = URLRequest(url: URL(string: "wss://api.openai.com/v1/realtime?model=\(model)")!)
@@ -85,10 +87,19 @@ final class RealtimeSession {
         send(["type": "response.create"])
     }
 
-    /// Forget a user turn that was really noise, and stop any reply it started.
-    func discard(itemID: String?) {
+    /// Forget a user turn that was really noise, and stop any reply it started. `thenRespond`: the noise cut
+    /// the tutor off mid-sentence, so she takes the floor back once the cancelled reply has ended.
+    func discard(itemID: String?, thenRespond: Bool = false) {
         cancelResponse()
         if let itemID { send(["type": "conversation.item.delete", "item_id": itemID]) }
+        guard thenRespond else { return }
+        if activeResponseID == nil { send(["type": "response.create"]) } else { respondWhenIdle = true }
+    }
+
+    /// Tell the model how much of a spoken reply was actually heard before it was cut off. Over a WebSocket
+    /// the server can't know what was played, so without this it believes the learner heard all of it.
+    func truncate(itemID: String, playedMs: Int) {
+        send(["type": "conversation.item.truncate", "item_id": itemID, "content_index": 0, "audio_end_ms": max(0, playedMs)])
     }
 
     func cancelResponse() {
@@ -183,7 +194,7 @@ final class RealtimeSession {
         case "input_audio_buffer.speech_stopped":
             events.onThinking()
         case "response.output_audio.delta":
-            if let b64 = event["delta"] as? String, let data = Data(base64Encoded: b64) { events.onAudio(data) }
+            if let b64 = event["delta"] as? String, let data = Data(base64Encoded: b64) { events.onAudio(data, event["item_id"] as? String) }
         case "response.output_audio_transcript.delta":
             if let text = event["delta"] as? String { events.onTranscriptDelta(text) }
         case "response.output_audio_transcript.done":
@@ -208,7 +219,13 @@ final class RealtimeSession {
             toolCalls = []
             activeResponseID = nil
             isResponding = !calls.isEmpty
-            if calls.isEmpty { events.onResponseFinished(); return }
+            let respond = respondWhenIdle
+            respondWhenIdle = false
+            if calls.isEmpty {
+                events.onResponseFinished()
+                if respond { send(["type": "response.create"]) }
+                return
+            }
             // Tools ran: let the tutor carry on speaking once their results are in.
             Task { @MainActor in
                 for call in calls { _ = await call.value }

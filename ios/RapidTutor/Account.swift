@@ -249,7 +249,7 @@ struct SettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.bold() } }
             .task { await account.refresh() }
-            .sheet(isPresented: $choosingVoice) { VoicePickerSheet(speed: UserDefaults.standard.object(forKey: "speed") as? Double ?? 1.4) }
+            .sheet(isPresented: $choosingVoice) { VoicePickerSheet(speed: UserDefaults.standard.object(forKey: "speed") as? Double ?? 1.1) }
             .sheet(isPresented: $editingReminder) {
                 ReminderSheet(title: "Daily learning", subtitle: "One nudge a day to spend a few minutes with Diotima on whatever you studied last.",
                               reminder: Reminders.global) { r in

@@ -76,6 +76,9 @@ final class TutorAudio {
     var onPlaybackIdle: (() -> Void)?
     private var pendingBuffers = 0
     private var generation = 0
+    /// Per conversation item since playback last stopped: frames queued and frames actually played.
+    private var queued: [(item: String, frames: Int)] = []
+    private var played: [String: Int] = [:]
     var isPlaying: Bool { pendingBuffers > 0 }
 
     /// Extra playback rate on top of the API's own speed (1.0 = none).
@@ -147,6 +150,8 @@ final class TutorAudio {
         guard recentRestarts.count <= 4 else { onProblem?("Audio keeps resetting (\(why)). End and resume the session."); return }
         generation += 1
         pendingBuffers = 0
+        queued = []
+        played = [:]
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             try startEngine()
@@ -186,19 +191,33 @@ final class TutorAudio {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    /// Main queue.
-    func play(_ pcm: Data) {
+    /// Main queue. `item`: the conversation item this audio belongs to.
+    func play(_ pcm: Data, item: String? = nil) {
         if !engine.isRunning { restart("engine stopped") }
         guard engine.isRunning, let buffer = RealtimeAudio.playbackBuffer(from: pcm) else { return }
         if !player.isPlaying { player.play() }
         pendingBuffers += 1
+        let frames = Int(buffer.frameLength)
+        if let item {
+            if let i = queued.firstIndex(where: { $0.item == item }) { queued[i].frames += frames } else { queued.append((item, frames)) }
+        }
         let generation = generation
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.generation == generation, self.pendingBuffers > 0 else { return }
+                if let item { self.played[item, default: 0] += frames }
                 self.pendingBuffers -= 1
                 if self.pendingBuffers == 0 { self.onPlaybackIdle?() }
             }
+        }
+    }
+
+    /// Main queue. Replies that are still playing or queued, with how much of each has been heard. Counted in
+    /// whole buffers of the audio as received, so it runs slightly short and ignores the local speed-up.
+    func unheard() -> [(item: String, ms: Int)] {
+        queued.compactMap { entry in
+            let done = played[entry.item] ?? 0
+            return done < entry.frames ? (entry.item, Int(Double(done) / RealtimeAudio.sampleRate * 1000)) : nil
         }
     }
 
@@ -206,6 +225,8 @@ final class TutorAudio {
     func stopPlayback() {
         generation += 1
         pendingBuffers = 0
+        queued = []
+        played = [:]
         player.stop()
         if engine.isRunning { player.play() }
         onPlaybackIdle?()

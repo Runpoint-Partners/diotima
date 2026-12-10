@@ -1,5 +1,5 @@
-Socrates is now called Diotima. In Plato's Symposium, Diotima is the teacher Socrates says taught him by questioning him.
+Long sessions now keep going. Before, a session ended after about an hour and you had to resume it. Diotima now carries on from where you were.
 
-The default voice is now a woman's. If you had picked a voice, it stays, and you can change it in Settings.
+She handles interruptions better. When you cut in, she knows how much you actually heard, and short answers like "mhm" are no longer ignored.
 
-Your courses, credit and shared links carry over.
+The default speaking speed is now 1.1x. If you picked a speed, it stays.

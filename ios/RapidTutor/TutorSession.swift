@@ -29,15 +29,23 @@ final class TutorSession: ObservableObject {
     @Published var muted = false { didSet { audio?.setMuted(muted) } }
     /// Set when free time ran out; the screen offers the own-key settings.
     @Published var needsOwnKey = false
-    @Published var speed: Double = UserDefaults.standard.object(forKey: "speed") as? Double ?? 1.4 {
+    @Published var speed: Double = UserDefaults.standard.object(forKey: "speed") as? Double ?? 1.1 {
         didSet { UserDefaults.standard.set(speed, forKey: "speed"); applySpeed() }
     }
 
     let courseID: UUID
     private let store: CourseStore
     private var realtime: RealtimeSession?
+    /// What the microphone feeds; follows `realtime` across a rollover.
+    private let link = RealtimeLink()
+    private var connectedAt = Date()
+    private var rolloverTimer: Task<Void, Never>?
     private var audio: TutorAudio?
     private var userSpeaking = false
+    /// Replies cut off part-way; any audio for them that is still arriving is dropped.
+    private var cutItems: Set<String> = []
+    /// The turn now being heard interrupted the tutor mid-sentence.
+    private var turnCutTutorOff = false
     private var meter: Task<Void, Never>?
     private var lastTick = Date()
 
@@ -64,32 +72,86 @@ final class TutorSession: ObservableObject {
             guard await TutorAudio.requestPermission() else { throw TutorError.permissionDenied }
             // Own key: straight to OpenAI on the learner's account. Otherwise through Diotima's metered relay,
             // which spends free time, then credit, and ends the session when both run out.
-            let realtime: RealtimeSession
-            if let ownKey = AccountState.shared.ownKey {
-                realtime = RealtimeSession(request: Backend.directRequest(key: ownKey))
-            } else {
+            if AccountState.shared.ownKey == nil {
                 await AccountState.shared.refresh()
                 guard AccountState.shared.canUseDiotimaKey else {
                     needsOwnKey = true
                     throw TutorError.server("You're out of free time and credit. Add credit or your own OpenAI key in Settings.")
                 }
-                guard let request = Backend.relayRequest() else { throw TutorError.server("Please sign in again.") }
-                realtime = RealtimeSession(request: request)
             }
+            guard let realtime = makeConnection() else { throw TutorError.server("Please sign in again.") }
             let audio = TutorAudio()
-            wire(realtime, audio)
+            wire(realtime, audio, speakFirst: true)
             self.realtime = realtime
+            link.current = realtime
             self.audio = audio
-            try audio.start { [weak realtime] pcm in realtime?.appendAudio(pcm) }
+            try audio.start { [link] pcm in link.current?.appendAudio(pcm) }
             audio.setMuted(muted)
             applySpeed()
             realtime.connect(session: sessionConfig(for: course))
+            connectedAt = Date()
+            startRolloverTimer()
             store.update(courseID) { $0.sessionCount += 1 }
             UIApplication.shared.isIdleTimerDisabled = true
         } catch {
             teardown()
             state = .failed(error.localizedDescription)
         }
+    }
+
+    private func makeConnection() -> RealtimeSession? {
+        if let ownKey = AccountState.shared.ownKey { return RealtimeSession(request: Backend.directRequest(key: ownKey)) }
+        return Backend.relayRequest().map { RealtimeSession(request: $0) }
+    }
+
+    // MARK: Rollover
+
+    /// OpenAI ends a Realtime session at 60 minutes. Before that, at a pause, the conversation moves to a fresh
+    /// connection that is told where things stand, so a long sitting carries on without the learner restarting.
+    static var rolloverAfter: TimeInterval {
+        #if DEBUG
+        let custom = UserDefaults.standard.double(forKey: "rolloverSeconds")
+        if custom > 0 { return custom }
+        #endif
+        return 50 * 60
+    }
+
+    private var rolloverDue: Bool { Date().timeIntervalSince(connectedAt) >= Self.rolloverAfter }
+
+    private func startRolloverTimer() {
+        rolloverTimer?.cancel()
+        rolloverTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard let self, !Task.isCancelled else { return }
+                self.rollOverIfQuiet()
+            }
+        }
+    }
+
+    /// Only between turns: nobody talking, no reply or tool call in flight.
+    private func rollOverIfQuiet() {
+        guard rolloverDue, state == .listening, !userSpeaking, let realtime, realtime.isReady, !realtime.isResponding,
+              audio?.isPlaying == false else { return }
+        rollOver(speakFirst: false)
+    }
+
+    /// `speakFirst`: the old connection died mid-conversation, so the tutor picks the thread back up herself.
+    @discardableResult
+    private func rollOver(speakFirst: Bool) -> Bool {
+        guard let course = store.course(courseID), let audio, let next = makeConnection() else { return false }
+        let old = realtime
+        wire(next, audio, speakFirst: speakFirst)
+        realtime = next
+        link.current = next
+        connectedAt = Date()
+        userSpeaking = false
+        turnCutTutorOff = false
+        cutItems = []
+        next.connect(session: sessionConfig(for: course, continuing: true))
+        old?.close()
+        print("Realtime rollover (speakFirst: \(speakFirst))")
+        return true
     }
 
     /// Shows a one-off problem in the status line (e.g. sharing failed).
@@ -131,10 +193,13 @@ final class TutorSession: ObservableObject {
             self.meter = nil
             Task { await tick() }   // the last partial interval
         }
+        rolloverTimer?.cancel()
+        rolloverTimer = nil
         if !liveTutorText.isEmpty { record(.tutor, liveTutorText) }
         liveTutorText = ""
         realtime?.close()
         realtime = nil
+        link.current = nil
         audio?.stop()
         audio = nil
         level = 0
@@ -144,7 +209,7 @@ final class TutorSession: ObservableObject {
     func send(text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let realtime else { return }
-        audio?.stopPlayback()
+        cutOff()
         record(.you, trimmed)
         realtime.sendUserText(trimmed)
     }
@@ -152,7 +217,20 @@ final class TutorSession: ObservableObject {
     /// Tap the orb while Diotima is talking to cut her off.
     func interrupt() {
         realtime?.cancelResponse()
-        audio?.stopPlayback()
+        cutOff()
+    }
+
+    /// Stops her voice and tells the model how much of the reply was heard. Returns true if it cut anything.
+    @discardableResult
+    private func cutOff() -> Bool {
+        guard let audio else { return false }
+        let cuts = audio.unheard()
+        for cut in cuts {
+            realtime?.truncate(itemID: cut.item, playedMs: cut.ms)
+            cutItems.insert(cut.item)
+        }
+        audio.stopPlayback()
+        return !cuts.isEmpty
     }
 
     // MARK: Speed
@@ -185,10 +263,10 @@ final class TutorSession: ObservableObject {
         return (value, json?["model"] as? String ?? "gpt-realtime-2.1")
     }
 
-    private func sessionConfig(for course: Course) -> [String: Any] {
+    private func sessionConfig(for course: Course, continuing: Bool = false) -> [String: Any] {
         [
             "type": "realtime",
-            "instructions": TutorPrompt.instructions(for: course),
+            "instructions": TutorPrompt.instructions(for: course, continuing: continuing),
             "tools": TutorPrompt.tools,
             "tool_choice": "auto",
             "audio": [
@@ -206,15 +284,16 @@ final class TutorSession: ObservableObject {
 
     // MARK: Events
 
-    private func wire(_ realtime: RealtimeSession, _ audio: TutorAudio) {
+    private func wire(_ realtime: RealtimeSession, _ audio: TutorAudio, speakFirst: Bool) {
         realtime.events.onReady = { [weak self, weak realtime] in
+            guard speakFirst else { return }   // a rollover between turns: the learner has the floor
             self?.state = .listening
             realtime?.createResponse()   // Diotima speaks first
         }
         realtime.events.onUserSpeaking = { [weak self] in
             guard let self else { return }
             userSpeaking = true
-            self.audio?.stopPlayback()   // barge-in
+            turnCutTutorOff = cutOff()   // barge-in
             if !liveTutorText.isEmpty { record(.tutor, liveTutorText + " —"); liveTutorText = "" }
             state = .listening
         }
@@ -226,9 +305,10 @@ final class TutorSession: ObservableObject {
             guard let self, !userSpeaking else { return }
             state = .thinking
         }
-        realtime.events.onAudio = { [weak self] pcm in
+        realtime.events.onAudio = { [weak self] pcm, item in
             guard let self else { return }
-            self.audio?.play(pcm)
+            if let item, cutItems.contains(item) { return }
+            self.audio?.play(pcm, item: item)
             state = .speaking
             level = level * 0.6 + RealtimeAudio.level(of: pcm) * 0.4
         }
@@ -243,20 +323,30 @@ final class TutorSession: ObservableObject {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if Self.isNoise(trimmed) {
                 // A cough, room noise or her own voice leaking back was taken as a turn. Drop it and
-                // whatever reply it triggered, so she doesn't answer "Right." to nothing.
-                self.audio?.stopPlayback()
+                // whatever reply it triggered, so she doesn't answer "Right." to nothing. If the noise cut her
+                // off mid-sentence, she picks up again; otherwise the learner still has the floor.
+                cutOff()
                 self.liveTutorText = ""
-                realtime.discard(itemID: itemID)
+                realtime.discard(itemID: itemID, thenRespond: turnCutTutorOff)
+                turnCutTutorOff = false
                 if state == .speaking || state == .thinking { state = .listening }
                 return
             }
+            turnCutTutorOff = false
             record(.you, trimmed)
         }
         realtime.events.onToolCall = { [weak self] name, args in
             self?.handleTool(name, args) ?? "{}"
         }
-        realtime.events.onClosed = { [weak self] error in
-            guard let self else { return }
+        realtime.events.onClosed = { [weak self, weak realtime] error in
+            guard let self, realtime === self.realtime else { return }
+            let outOfCredit = (error as? TutorError).map { if case .server(let m) = $0 { m.contains("credit") } else { false } } ?? false
+            // The connection reached OpenAI's time limit before a pause came up: carry on with a fresh one.
+            if error != nil, !outOfCredit, rolloverDue {
+                if !liveTutorText.isEmpty { record(.tutor, liveTutorText + " —"); liveTutorText = "" }
+                self.audio?.stopPlayback()
+                if rollOver(speakFirst: true) { return }
+            }
             teardown()
             if let e = error as? TutorError, case .server(let m) = e, m.contains("credit") {
                 needsOwnKey = true
@@ -275,16 +365,16 @@ final class TutorSession: ObservableObject {
             guard let self, state == .speaking else { return }
             state = .listening
             level = 0
+            rollOverIfQuiet()
         }
     }
 
     /// Transcripts that mean "nobody said anything": empty, punctuation, or the phrases speech-to-text
-    /// invents for background noise.
+    /// invents for background noise. Fillers ("um", "hmm", "mhm") are the learner speaking and are kept.
     static func isNoise(_ text: String) -> Bool {
         let words = text.lowercased().unicodeScalars.filter { CharacterSet.letters.contains($0) || $0 == " " }
         let cleaned = String(String.UnicodeScalarView(words)).split(separator: " ").joined(separator: " ")
-        let phantoms: Set<String> = ["", "you", "thank you", "thanks", "thanks for watching", "thank you for watching",
-                                     "bye", "uh", "um", "hmm", "mm", "mhm", "ah", "oh"]
+        let phantoms: Set<String> = ["", "you", "thank you", "thanks", "thanks for watching", "thank you for watching", "bye"]
         return phantoms.contains(cleaned)   // "" included; single letters like "B" are real answers
     }
 
@@ -331,5 +421,15 @@ final class TutorSession: ObservableObject {
         default:
             return #"{"ok":false,"error":"Unknown tool."}"#
         }
+    }
+}
+
+/// The connection the microphone feeds. Swapped when a session rolls over; read on the audio thread.
+final class RealtimeLink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: RealtimeSession?
+    var current: RealtimeSession? {
+        get { lock.withLock { session } }
+        set { lock.withLock { session = newValue } }
     }
 }

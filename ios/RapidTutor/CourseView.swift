@@ -236,7 +236,7 @@ struct CourseView: View {
 
 struct SpeedMenu: View {
     @Binding var speed: Double
-    private let options: [Double] = [1.0, 1.2, 1.4, 1.5, 1.75, 2.0]
+    private let options: [Double] = [1.0, 1.1, 1.2, 1.4, 1.5, 1.75, 2.0]
 
     var body: some View {
         Menu {

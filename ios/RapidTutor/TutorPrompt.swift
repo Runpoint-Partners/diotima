@@ -3,7 +3,7 @@ import Foundation
 /// Diotima's instructions and tools. The method is adapted from Jane Street's socratic-tutor agent skill
 /// (github.com/janestreet/agent_skills), reshaped for a brisk spoken session with an on-screen skill map.
 enum TutorPrompt {
-    static func instructions(for course: Course) -> String {
+    static func instructions(for course: Course, continuing: Bool = false) -> String {
         """
         You are Diotima, a personal voice tutor. You take the learner from where they are to genuine mastery of \
         one topic using the Socratic method: you teach mainly by asking questions that make them reason, predict \
@@ -74,7 +74,7 @@ enum TutorPrompt {
         - "How am I doing?": summarize in two sentences (the map is on screen).
         - Questions off the topic: answer briefly, then steer back.
 
-        \(stateSection(for: course))
+        \(stateSection(for: course, continuing: continuing))
         """
     }
 
@@ -96,7 +96,9 @@ enum TutorPrompt {
         return parts.joined(separator: "\n\n")
     }
 
-    private static func stateSection(for course: Course) -> String {
+    /// `continuing`: the same sitting on a fresh connection (OpenAI ends a Realtime session at 60 minutes).
+    private static func stateSection(for course: Course, continuing: Bool = false) -> String {
+        if continuing { return continuingSection(for: course) }
         if course.subskills.isEmpty && course.notes.isEmpty && course.transcript.isEmpty {
             return """
             # Session state
@@ -121,6 +123,30 @@ enum TutorPrompt {
 
         Open by saying in one sentence where you left off, then ask one quick review question on earlier material \
         before continuing. Don't rebuild the skill map unless it's empty.
+        """
+    }
+
+    private static func continuingSection(for course: Course) -> String {
+        let map = course.subskills.map { "- \($0.name): \($0.level)/5" }.joined(separator: "\n")
+        let recent = course.transcript.suffix(40).map { "\($0.speaker == .tutor ? "Diotima" : "Learner"): \($0.text)" }
+            .joined(separator: "\n")
+        return """
+        # Session state (the same sitting, still in progress)
+        Phase: \(course.phase.rawValue)
+        Current focus: \(course.currentFocus ?? "not set")
+        Skill map:
+        \(map.isEmpty ? "(not built yet)" : map)
+
+        Your notes so far:
+        \(course.notes.isEmpty ? "(none)" : course.notes)
+
+        The most recent lines of this conversation:
+        \(recent.isEmpty ? "(none)" : recent)
+
+        The voice connection was just refreshed in the middle of this conversation. The learner didn't notice and \
+        nothing was lost. Never mention it. Don't greet, recap, restart the diagnostic or add a review question \
+        because of it. If the last line above is your question, wait for their answer and judge it against that \
+        question; otherwise carry straight on from where the conversation stops.
         """
     }
 

@@ -165,6 +165,20 @@ function capScript(script, max) {
   return script;
 }
 
+/// A script sent by the app, made safe to record: the right shape, and never over the character budget
+/// the primer was charged for. `capScript` alone stops at 16 lines, however long each line is.
+function cleanScript(script, max) {
+  const lines = (Array.isArray(script?.lines) ? script.lines : [])
+    .filter((l) => l && typeof l.text === "string" && l.text.trim())
+    .slice(0, 200)
+    .map((l) => ({ speaker: l.speaker === "expert" ? "expert" : "host", text: l.text.slice(0, 400) }));
+  if (!lines.length) return null;
+  const clean = capScript({ title: String(script.title || "").slice(0, 120), outline: String(script.outline || "").slice(0, 1500), lines }, max);
+  while (scriptLength(clean) > max && clean.lines.length > 1) clean.lines.pop();
+  if (scriptLength(clean) > max) clean.lines[0].text = clean.lines[0].text.slice(0, max);
+  return clean;
+}
+
 /// Split at speaker turns into requests under the dialogue API's ~2,000 character limit.
 function planChunks(lines, limit = 1800) {
   const chunks = [[]];
@@ -272,13 +286,17 @@ export class PrimerJob extends DurableObject {
     const existing = await this.ctx.storage.get("job");
     if (existing) return this.view(existing);   // same id again: never start a second job
     const minutes = input.minutes === 5 ? 5 : 10;
+    const script = input.script ? cleanScript(input.script, LENGTHS[minutes].max) : null;
     const job = {
-      state: input.script ? "recording" : "writing",
+      state: script ? "recording" : "writing",
       topic: String(input.topic || "").slice(0, 300),
       vision: input.vision || "",
       subtopic: input.subtopic || "",
       minutes,
-      script: input.script ? capScript(input.script, LENGTHS[minutes].max) : null,
+      script,
+      // Who paid, set by the route and never by the app, so a primer that fails before recording can be refunded.
+      jobId: String(input.jobId || ""),
+      payer: input.__charged === true && typeof input.__payer === "string" ? input.__payer : null,
       chunks: null,
       chunksDone: 0,
       attempts: 0,
@@ -337,6 +355,7 @@ export class PrimerJob extends DurableObject {
     const job = await this.ctx.storage.get("job");
     if (!job) return;
     if (job.state === "ready" || job.state === "failed" || job.state === "cancelled") {
+      if (job.refundDue) return this.refund(job);
       if (Date.now() - job.createdAt > KEEP_FOR_MS) await this.ctx.storage.deleteAll();   // never downloaded
       return;
     }
@@ -374,6 +393,8 @@ export class PrimerJob extends DurableObject {
       if (err.final || err.status === 402 || job.attempts >= MAX_ATTEMPTS) {
         job.state = "failed";
         job.error = err.message || "Something went wrong.";
+        // Nothing was recorded, so nothing was spent on voices: give the free time or credit back.
+        if (job.payer && job.chunksDone === 0) job.refundDue = true;
       }
     }
     const latest = await this.ctx.storage.get("job");
@@ -381,7 +402,21 @@ export class PrimerJob extends DurableObject {
     if (!["writing", "recording"].includes(job.state)) job.userKey = null;   // finished: forget the learner's key
     await this.ctx.storage.put("job", job);
     if (job.state === "writing" || job.state === "recording") await this.ctx.storage.setAlarm(Date.now() + (job.attempts ? 15_000 : 100));
-    else await this.ctx.storage.setAlarm(Date.now() + KEEP_FOR_MS);   // housekeeping
+    else await this.ctx.storage.setAlarm(Date.now() + (job.refundDue ? 100 : KEEP_FOR_MS));   // refund, or housekeeping
+  }
+
+  /// Give back what a failed primer cost. Runs from the alarm, so it never throws: it tries again in a minute.
+  async refund(job) {
+    try {
+      await account(this.env, job.payer, "primerRefund", { jobId: job.jobId });
+      job.refundDue = false;
+    } catch (err) {
+      job.refundTries = (job.refundTries || 0) + 1;
+      console.error("primer refund failed", job.refundTries, err.message);
+      if (job.refundTries >= 10) job.refundDue = false;
+    }
+    await this.ctx.storage.put("job", job);
+    await this.ctx.storage.setAlarm(Date.now() + (job.refundDue ? 60_000 : KEEP_FOR_MS));
   }
 }
 
@@ -394,6 +429,7 @@ function account(env, userId, action, input = {}) {
 
 const validUser = (id) => typeof id === "string" && /^[A-Za-z0-9-]{16,64}$/.test(id);
 const UPDATE_APP = "This version of Diotima is no longer supported. Update it from the App Store or TestFlight.";
+const TOO_MANY_IDEAS = "That's a lot of course ideas for one day. Try again tomorrow.";
 const FREE_TIME_USED = "Your free time with Diotima is used up. Add credit or your own OpenAI API key in Settings to keep going.";
 
 /// Signed-in user from the session token. An id sent in the request body is never trusted: anyone could
@@ -422,7 +458,10 @@ async function relay(request, env, { model, onUsage }) {
     headers: { Upgrade: "websocket", Authorization: `Bearer ${env.OPENAI_API_KEY}` },
   });
   const upstream = upstreamRes.webSocket;
-  if (!upstream) return json({ error: "Couldn't reach OpenAI." }, 502);
+  if (!upstream) {
+    console.error("relay upstream refused", upstreamRes.status);
+    return json({ error: "Couldn't reach OpenAI." }, 502);
+  }
   const [client, server] = Object.values(new WebSocketPair());
   upstream.accept();
   server.accept();
@@ -431,7 +470,11 @@ async function relay(request, env, { model, onUsage }) {
   const close = (code = 1000, reason = "") => {
     if (closed) return;
     closed = true;
-    try { server.close(code, reason); } catch {}
+    // A dropped upstream reports 1006 (or 1015), which close() refuses to send. Left as is, the throw
+    // was swallowed and the phone's socket stayed open with nothing behind it.
+    const sendable = code === 1000 || (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999);
+    if (!sendable) console.error("relay upstream dropped", code, reason);
+    try { server.close(sendable ? code : 1011, String(reason || "").slice(0, 100)); } catch { try { server.close(1011); } catch {} }
     try { upstream.close(1000, "relay closed"); } catch {}
   };
   server.addEventListener("message", (e) => { try { upstream.send(e.data); } catch { close(1011); } });
@@ -531,15 +574,25 @@ const ROUTES = {
   },
   "/share/create": async (env, body, request) => createShare(env, await requireUser(env, request), body),
   "/share/get": async (env, body) => getShare(env, String(body.id || "")),
-  "/flavors": async (env, body, request) => { await requireUser(env, request); return json(await flavors(env, body)); },
+  "/flavors": async (env, body, request) => {
+    // Free, but each one is a model call on Diotima's key, so an account gets a day's worth and no more.
+    const limit = await account(env, await requireUser(env, request), "flavors");
+    if (limit.refused) throw new HttpError(429, TOO_MANY_IDEAS);
+    return json(await flavors(env, body));
+  },
   "/primer/start": async (env, body, request) => {
     // On Diotima's keys a primer spends free time or credit; with the learner's own key it's free.
     const userId = await requireUser(env, request);
-    if (!body.openaiKey) {
+    // Only a real-looking key counts as the learner's own. Anything else is charged: the job would run on
+    // Diotima's keys, and "openaiKey": "x" used to get it for nothing.
+    const ownKey = typeof body.openaiKey === "string" && body.openaiKey.startsWith("sk-");
+    let charged = false;
+    if (!ownKey) {
       const charge = await account(env, userId, "primer", { jobId: body.jobId, minutes: body.minutes });
       if (charge.refused) return json({ state: "failed", error: FREE_TIME_USED, code: "free_time_used" });
+      charged = charge.charged === true;
     }
-    return job(env, body, "start");
+    return job(env, { ...body, openaiKey: ownKey ? body.openaiKey : undefined, __payer: userId, __charged: charged }, "start");
   },
   "/primer/status": async (env, body, request) => { await requireUser(env, request); return job(env, body, "status"); },
   "/primer/chunk": async (env, body, request) => { await requireUser(env, request); return job(env, body, "chunk"); },
